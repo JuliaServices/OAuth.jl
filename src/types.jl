@@ -1394,12 +1394,14 @@ function build_client_assertion(
     return build_hmac_jws_compact(header, payload, auth.secret, auth.alg)
 end
 
+# The form of `url` that a DPoP proof's `htu` claim carries and is compared in
+# (RFC 9449 Sections 4.2 and 4.3): no query and no fragment, with the scheme and
+# host in lowercase and a default port left out.
 function normalize_dpop_url(url::AbstractString)
     uri = HTTP.URI(String(url))
     scheme = lowercase(String(uri.scheme))
-    host = uri.host === nothing ? "" : String(uri.host)
+    host = uri.host === nothing ? "" : lowercase(String(uri.host))
     path = String(uri.path)
-    query = String(uri.query)
     if isempty(path)
         path = "/"
     end
@@ -1416,11 +1418,7 @@ function normalize_dpop_url(url::AbstractString)
     if port_value !== nothing && !is_default_port(scheme, port_value)
         base = string(base, ":", port_value)
     end
-    if isempty(query)
-        return base * path
-    else
-        return base * path * "?" * query
-    end
+    return base * path
 end
 
 function is_default_port(scheme::AbstractString, port)
