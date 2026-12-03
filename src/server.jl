@@ -62,6 +62,16 @@ function authorization_credentials(req::HTTP.Request)
     return AuthorizationCredentials(scheme, token)
 end
 
+# Splits decoded HTTP Basic credentials at the first colon. Returns `nothing`
+# when there is no colon.
+function split_basic_credentials(decoded::String)
+    idx = findfirst(==(':'), decoded)
+    idx === nothing && return nothing
+    # prevind/nextind: the neighbouring character may be multi-byte
+    return (SubString(decoded, firstindex(decoded), prevind(decoded, idx)),
+            SubString(decoded, nextind(decoded, idx)))
+end
+
 function bearer_token(req::HTTP.Request)
     creds = authorization_credentials(req)
     if creds !== nothing && ascii_lc_isequal(creds.scheme, "bearer")
@@ -70,14 +80,10 @@ function bearer_token(req::HTTP.Request)
     return ""
 end
 
-function parse_form_urlencoded(body_bytes)
-    text = String(body_bytes)
-    params = Dict{String,String}()
-    for (k, v) in HTTP.URIs.queryparams(HTTP.URI("?" * text))
-        params[String(k)] = String(v)
-    end
-    return params
-end
+# Parameters of an application/x-www-form-urlencoded body; the last value of a
+# repeated name wins. Throws `OAuthError(:invalid_request)` on a malformed escape.
+parse_form_urlencoded(body_bytes) =
+    last_value_dict(parse_parameter_pairs(String(copy(body_bytes))))
 
 function request_body_bytes(req::HTTP.Request)
     if req.body isa Vector{UInt8}
@@ -117,8 +123,9 @@ function parse_parameter_pairs(text::AbstractString)
         value = ""
         idx = findfirst(==('='), segment)
         if idx !== nothing
-            key = idx == 1 ? "" : segment[1:idx-1]
-            value = idx == lastindex(segment) ? "" : segment[idx+1:end]
+            # prevind/nextind: the neighbouring character may be multi-byte
+            key = SubString(segment, firstindex(segment), prevind(segment, idx))
+            value = SubString(segment, nextind(segment, idx))
         end
         decoded_key = decode_form_component(key, "parameter key")
         decoded_value = decode_form_component(value, decoded_key)
@@ -1799,16 +1806,18 @@ function client_credentials_authenticator(credentials; allow_public::Bool=false)
             catch err
                 throw(OAuthError(:invalid_client, "Invalid Authorization header: $(err)"))
             end
-            idx = findfirst(==(':'), decoded)
-            idx === nothing && throw(OAuthError(:invalid_client, "Invalid Authorization credentials"))
+            parts = split_basic_credentials(decoded)
+            parts === nothing && throw(OAuthError(:invalid_client, "Invalid Authorization credentials"))
             username = try
-                decode_form_component(decoded[1:idx-1], "client_id")
+                decode_form_component(parts[1], "client_id")
             catch err
+                err isa OAuthError || rethrow()
                 throw(OAuthError(:invalid_client, err.message))
             end
             password = try
-                decode_form_component(decoded[idx+1:end], "client_secret")
+                decode_form_component(parts[2], "client_secret")
             catch err
+                err isa OAuthError || rethrow()
                 throw(OAuthError(:invalid_client, err.message))
             end
             expected = get(normalized, username, nothing)
@@ -1879,7 +1888,12 @@ function build_authorization_endpoint(config::AuthorizationEndpointConfig)
         if !(method == "GET" || method == "POST")
             return HTTP.Response(405, prepare_headers(["Allow" => "GET, POST"]), "")
         end
-        pairs = request_param_pairs(req)
+        pairs = try
+            request_param_pairs(req)
+        catch err
+            err isa OAuthError || rethrow()
+            return authorization_error_response(err.message)
+        end
         params = last_value_dict(pairs)
         multi = multi_value_dict(pairs)
         client_id = get(params, "client_id", nothing)
@@ -2302,7 +2316,12 @@ function build_token_endpoint(config::TokenEndpointConfig)
         request_method(req) == "POST" || return HTTP.Response(405, prepare_headers(["Allow" => "POST"]), "")
         content_type = lowercase(String(header_value(req.headers, "Content-Type", "")))
         startswith(content_type, "application/x-www-form-urlencoded") || return token_error_response("invalid_request", "Content-Type must be application/x-www-form-urlencoded")
-        pairs = request_param_pairs(req)
+        pairs = try
+            request_param_pairs(req)
+        catch err
+            err isa OAuthError || rethrow()
+            return token_error_response("invalid_request", err.message)
+        end
         params = last_value_dict(pairs)
         grant_type = get(params, "grant_type", nothing)
         grant_type === nothing && return token_error_response("invalid_request", "grant_type is required")
@@ -2378,10 +2397,9 @@ function authenticate_request(auth::BasicCredentialsAuthenticator, req::HTTP.Req
     catch
         return false
     end
-    idx = findfirst(==(':'), decoded)
-    idx === nothing && return false
-    username = decoded[1:idx-1]
-    password = decoded[idx+1:end]
+    parts = split_basic_credentials(decoded)
+    parts === nothing && return false
+    username, password = parts
     expected = get(auth.credentials, username, nothing)
     return expected !== nothing && secure_compare(password, expected)
 end
@@ -2612,18 +2630,26 @@ function parse_numeric_claim(value::Bool)
     return nothing
 end
 
+# Seconds since the epoch for 9999-12-31T23:59:59. A NumericDate beyond it is
+# not a usable time and would overflow the DateTime arithmetic.
+const MAX_NUMERIC_DATE = 253402300799
+
+# The time a JWT NumericDate claim names, or `nothing` when `value` is not a
+# number (or numeric string) between the epoch and the year 9999.
 function parse_numeric_claim(value)
-    if value isa Integer
-        return Dates.unix2datetime(value)
+    seconds = if value isa Integer
+        value
     elseif value isa Real
-        return Dates.unix2datetime(floor(Int, value))
+        isfinite(value) || return nothing
+        floor(value)
     elseif value isa AbstractString
-        parsed = tryparse(Int, value)
-        parsed === nothing && return nothing
-        return Dates.unix2datetime(parsed)
+        tryparse(Int, value)
     else
-        return nothing
+        nothing
     end
+    seconds === nothing && return nothing
+    0 <= seconds <= MAX_NUMERIC_DATE || return nothing
+    return Dates.unix2datetime(Int(seconds))
 end
 
 """
@@ -2819,7 +2845,12 @@ function verify_dpop_proof(
     expected_htu = normalized_request_url(req, origin)
     htu = get(payload, "htu", nothing)
     htu isa AbstractString || throw(OAuthError(:invalid_token, "DPoP proof missing htu"))
-    normalize_dpop_url(String(htu)) == expected_htu || throw(OAuthError(:invalid_token, "DPoP htu mismatch"))
+    proof_htu = try
+        normalize_dpop_url(String(htu))
+    catch
+        throw(OAuthError(:invalid_token, "DPoP htu is not a valid URL"))
+    end
+    proof_htu == expected_htu || throw(OAuthError(:invalid_token, "DPoP htu mismatch"))
     htm = get(payload, "htm", nothing)
     htm isa AbstractString || throw(OAuthError(:invalid_token, "DPoP proof missing htm"))
     request_method_value = uppercase(request_method(req))
@@ -2970,8 +3001,12 @@ function build_introspection_handler(store::AccessTokenStore; authenticator::Uni
     function handler(req::HTTP.Request)
         authenticate_request(authenticator, req) || return unauthorized_endpoint_response(authenticator)
         request_method(req) == "POST" || return HTTP.Response(405, prepare_headers(["Allow" => "POST"]), "")
-        body_bytes = request_body_bytes(req)
-        params = parse_form_urlencoded(body_bytes)
+        params = try
+            parse_form_urlencoded(request_body_bytes(req))
+        catch err
+            err isa OAuthError || rethrow()
+            return json_no_store_response(Dict("error" => "invalid_request", "error_description" => err.message); status=400)
+        end
         token = get(params, "token", nothing)
         token === nothing && return json_no_store_response(Dict("error" => "invalid_request", "error_description" => "token parameter is required"); status=400)
         hint = get(params, "token_type_hint", nothing)
@@ -3020,8 +3055,12 @@ function build_revocation_handler(store::AccessTokenStore; authenticator::Union{
     function handler(req::HTTP.Request)
         authenticate_request(authenticator, req) || return unauthorized_endpoint_response(authenticator)
         request_method(req) == "POST" || return HTTP.Response(405, prepare_headers(["Allow" => "POST"]), "")
-        body_bytes = request_body_bytes(req)
-        params = parse_form_urlencoded(body_bytes)
+        params = try
+            parse_form_urlencoded(request_body_bytes(req))
+        catch err
+            err isa OAuthError || rethrow()
+            return json_no_store_response(Dict("error" => "invalid_request", "error_description" => err.message); status=400)
+        end
         token = get(params, "token", nothing)
         token === nothing && return json_no_store_response(Dict("error" => "invalid_request", "error_description" => "token parameter is required"); status=400)
         hint = get(params, "token_type_hint", nothing)
