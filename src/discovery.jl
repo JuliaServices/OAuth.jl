@@ -49,15 +49,43 @@ function fetch_protected_resource_metadata(url::AbstractString; headers=HTTP.Hea
     return ProtectedResourceMetadata(json)
 end
 
+# The metadata URLs to try for an issuer, in order. RFC 8414 Section 3.1 inserts
+# the well-known segment between the host and the issuer's path; OpenID Connect
+# Discovery appends it to the issuer. An issuer without a path has one URL per
+# document name. An issuer with a path gets both placements.
+function authorization_server_metadata_urls(issuer_url::String, issuer_uri)
+    appended = [
+        string(issuer_url, "/.well-known/oauth-authorization-server"),
+        string(issuer_url, "/.well-known/openid-configuration"),
+    ]
+    path = strip_trailing_slash(String(issuer_uri.path))
+    isempty(path) && return appended
+    isempty(String(issuer_uri.query)) || return appended
+    endswith(issuer_url, path) || return appended
+    origin = issuer_url[1:prevind(issuer_url, lastindex(issuer_url) - ncodeunits(path) + 1)]
+    return [
+        string(origin, "/.well-known/oauth-authorization-server", path),
+        appended[1],
+        string(origin, "/.well-known/openid-configuration", path),
+        appended[2],
+    ]
+end
+
 """
     fetch_authorization_server_metadata(issuer; headers=HTTP.Headers(), http=HTTP, verbose=false, kwargs...)
 
 Reads the `.well-known/oauth-authorization-server` or
 `.well-known/openid-configuration` document for the given `issuer` URL and
 returns an [`AuthorizationServerMetadata`](@ref) value.  The function
-follows the fallback order recommended by the spec, double-checks the
-issuer identifier inside the document, and verifies that the endpoints are
-HTTPS.
+double-checks the issuer identifier inside the document and verifies that
+the endpoints are HTTPS.
+
+For an issuer with a path, such as `https://id.example/tenant1`, it tries in
+order: `https://id.example/.well-known/oauth-authorization-server/tenant1`
+(RFC 8414), `https://id.example/tenant1/.well-known/oauth-authorization-server`,
+`https://id.example/.well-known/openid-configuration/tenant1`, and
+`https://id.example/tenant1/.well-known/openid-configuration` (OpenID Connect
+Discovery). The first URL that answers with a metadata document is used.
 
 # Examples
 ```julia
@@ -67,11 +95,8 @@ AuthorizationServerMetadata(issuer = \"https://id.example\", …)
 """
 function fetch_authorization_server_metadata(issuer::AbstractString; headers=HTTP.Headers(), http=HTTP, verbose::Bool=false, kwargs...)
     issuer_url = strip_trailing_slash(String(issuer))
-    ensure_https_url(issuer_url, "Issuer URL")
-    endpoints = [
-        string(issuer_url, "/.well-known/oauth-authorization-server"),
-        string(issuer_url, "/.well-known/openid-configuration"),
-    ]
+    issuer_uri = ensure_https_url(issuer_url, "Issuer URL")
+    endpoints = authorization_server_metadata_urls(issuer_url, issuer_uri)
     last_err = nothing
     for endpoint in endpoints
         try

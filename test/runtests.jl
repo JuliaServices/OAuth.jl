@@ -666,6 +666,48 @@ end
     @test prm.resource == "https://api.example.com"
     @test prm.authorization_servers == ["https://id.example.com"]
 
+    # An issuer with a path: RFC 8414 puts the well-known segment before the path,
+    # OpenID Connect Discovery after it. Both placements are tried.
+    tenant_doc = Dict("issuer" => "https://id.example.com/tenant1",
+        "authorization_endpoint" => "https://id.example.com/tenant1/auth",
+        "token_endpoint" => "https://id.example.com/tenant1/token")
+    function tenant_fetch(served_url; issuer="https://id.example.com/tenant1")
+        requested = String[]
+        http = (get = (url; kwargs...) -> begin
+            push!(requested, url)
+            url == served_url ? HTTP.Response(200, JSON.json(tenant_doc)) : HTTP.Response(404, "")
+        end,)
+        return fetch_authorization_server_metadata(issuer; http), requested
+    end
+    rfc8414_meta, rfc8414_requests = tenant_fetch("https://id.example.com/.well-known/oauth-authorization-server/tenant1")
+    @test rfc8414_meta.token_endpoint == "https://id.example.com/tenant1/token"
+    @test rfc8414_requests == ["https://id.example.com/.well-known/oauth-authorization-server/tenant1"]
+    @test tenant_fetch("https://id.example.com/tenant1/.well-known/oauth-authorization-server")[1].issuer == "https://id.example.com/tenant1"
+    @test tenant_fetch("https://id.example.com/.well-known/openid-configuration/tenant1")[1].issuer == "https://id.example.com/tenant1"
+    oidc_meta, oidc_requests = tenant_fetch("https://id.example.com/tenant1/.well-known/openid-configuration"; issuer="https://id.example.com/tenant1/")
+    @test oidc_meta.issuer == "https://id.example.com/tenant1"
+    @test oidc_requests == [
+        "https://id.example.com/.well-known/oauth-authorization-server/tenant1",
+        "https://id.example.com/tenant1/.well-known/oauth-authorization-server",
+        "https://id.example.com/.well-known/openid-configuration/tenant1",
+        "https://id.example.com/tenant1/.well-known/openid-configuration",
+    ]
+    # the document must still name the issuer that was asked for
+    other_tenant = try
+        fetch_authorization_server_metadata("https://id.example.com/tenant2";
+            http=(get = (url; kwargs...) -> HTTP.Response(200, JSON.json(tenant_doc)),))
+    catch err
+        err
+    end
+    @test other_tenant isa OAuthError && other_tenant.code == :metadata_error
+    # an issuer without a path keeps its two URLs
+    @test OAuth.authorization_server_metadata_urls("https://id.example.com", HTTP.URI("https://id.example.com")) == [
+        "https://id.example.com/.well-known/oauth-authorization-server",
+        "https://id.example.com/.well-known/openid-configuration",
+    ]
+    @test OAuth.authorization_server_metadata_urls("https://id.example.com:8443/a/b", HTTP.URI("https://id.example.com:8443/a/b"))[1] ==
+        "https://id.example.com:8443/.well-known/oauth-authorization-server/a/b"
+
     issuer = select_authorization_server(prm)
     @test issuer == "https://id.example.com"
 
