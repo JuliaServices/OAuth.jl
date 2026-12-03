@@ -2071,6 +2071,27 @@ end
     @test req_dpop.context[:dpop]
     replay_resp = dpop_middleware(req_dpop)
     @test replay_resp.status == 401
+    # RFC 9449: htu carries no query or fragment, and a request's query string is
+    # ignored when the proof is checked. Scheme and host compare case-insensitively.
+    dpop_payload(jwt) = JSON.parse(String(OAuth.base64urldecode(split(jwt, '.')[2])))
+    query_proof = OAuth.create_dpop_proof(dpop_client, "GET", "https://API.example.com/resource?page=2&q=a%20b#top", Dates.now(UTC); access_token=dpop_token.token)
+    @test dpop_payload(query_proof)["htu"] == "https://api.example.com/resource"
+    query_req = HTTP.Request("GET", "/resource?page=2&q=a%20b", ["Authorization" => "DPoP $(dpop_token.token)", "DPoP" => query_proof], "")
+    @test dpop_middleware(query_req).status == 200
+    # a proof from a client that left the query in htu is still for this path
+    signed_proof(htu) = begin
+        proof_header = Dict{String,Any}("typ" => "dpop+jwt", "jwk" => dpop_client.public_jwk)
+        proof_payload = Dict{String,Any}("htu" => htu, "htm" => "GET", "iat" => OAuth.datetime_to_unix(Dates.now(UTC)),
+            "jti" => OAuth.random_state(), "ath" => OAuth.base64url(OAuth.SHA.sha256(codeunits(dpop_token.token))))
+        OAuth.build_jws_compact(proof_header, proof_payload, dpop_client.signer, dpop_client.alg)
+    end
+    resource_request(target, proof) = HTTP.Request("GET", target, ["Authorization" => "DPoP $(dpop_token.token)", "DPoP" => proof], "")
+    @test dpop_middleware(resource_request("/resource?page=2", signed_proof("https://api.example.com/resource?page=2"))).status == 200
+    @test dpop_middleware(resource_request("/resource?page=2", signed_proof("HTTPS://API.EXAMPLE.COM/resource"))).status == 200
+    # the path still has to match exactly
+    @test dpop_middleware(resource_request("/resource?page=2", signed_proof("https://api.example.com/other"))).status == 401
+    @test dpop_middleware(resource_request("/resource", signed_proof("https://api.example.com/Resource"))).status == 401
+    @test dpop_middleware(resource_request("/resource", signed_proof("https://other.example.com/resource"))).status == 401
     # a proof naming an unknown alg is rejected without creating a Symbol
     interned(s) = ccall(:jl_symbol_lookup, Ptr{Cvoid}, (Cstring,), s) != C_NULL
     unknown_alg = "X" * uppercase(string(rand(UInt128); base=36))

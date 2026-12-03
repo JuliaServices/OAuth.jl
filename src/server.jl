@@ -2729,13 +2729,11 @@ function normalized_request_url(req::HTTP.Request, origin::ResourceOrigin)
     end
     path = String(uri.path)
     isempty(path) && (path = "/")
-    query = String(uri.query)
     base = string(scheme, "://", host)
     if port !== nothing && !is_default_port(scheme, port)
         base = string(base, ":", port)
     end
-    absolute = isempty(query) ? base * path : base * path * "?" * query
-    return normalize_dpop_url(absolute)
+    return normalize_dpop_url(base * path)
 end
 
 # DPoP proofs are verified with the EC or RSA key they carry
