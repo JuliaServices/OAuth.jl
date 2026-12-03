@@ -374,6 +374,10 @@ end
 
 function verify_jws(verifier::ECVerifier, alg::Symbol, signing_input::Vector{UInt8}, signature::Vector{UInt8})
     alg in SUPPORTED_EC_ALGS || error("Unsupported EC JWT alg $(alg)")
+    # RFC 7518 Section 3.4: each algorithm has one curve, and the signature is the
+    # fixed-width concatenation r || s for that curve
+    verifier.curve === (alg === :ES256 ? :P256 : :P384) || return false
+    length(signature) == (alg === :ES256 ? 64 : 96) || return false
     return JWTs.verify_ec(verifier.key, jose_alg_name(alg), signing_input_string(signing_input), signature)
 end
 

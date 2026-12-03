@@ -2396,6 +2396,80 @@ end
     @test OAuth.authenticate_request(management_auth, management_req)
 end
 
+@testset "Malformed requests get 4xx responses" begin
+    issuer = JWTAccessTokenIssuer(issuer = "https://as.example", audience = ["https://api.example"],
+        private_key = generate_ec_private_key(), alg = :ES256, kid = "k1")
+    form_headers = ["Content-Type" => "application/x-www-form-urlencoded"]
+    basic(raw) = "Basic " * Base64.base64encode(raw)
+    error_code(resp) = JSON.parse(String(resp.body))["error"]
+
+    token_endpoint = build_token_endpoint(TokenEndpointConfig(
+        code_store = InMemoryAuthorizationCodeStore(), token_issuer = issuer,
+        client_authenticator = client_credentials_authenticator(Dict("c1" => "secret"))))
+    for body in ("grant_type=%zz", "é=1&grant_type=authorization_code", "grant_type=authorization_code&é")
+        resp = token_endpoint(HTTP.Request("POST", "/token", form_headers, body))
+        @test resp.status == 400
+        @test error_code(resp) in ("invalid_request", "invalid_client")
+    end
+    code_request = "grant_type=authorization_code&code=x&redirect_uri=y"
+    for credentials in ("é:x", "c1:é", "é", "c%zz:secret")
+        resp = token_endpoint(HTTP.Request("POST", "/token",
+            vcat(form_headers, ["Authorization" => basic(credentials)]), code_request))
+        @test resp.status == 401
+        @test error_code(resp) == "invalid_client"
+    end
+
+    authorize = build_authorization_endpoint(AuthorizationEndpointConfig(
+        code_store = InMemoryAuthorizationCodeStore(),
+        redirect_uri_resolver = (req, client_id, requested) -> "https://app.example/cb",
+        consent_handler = (req, ctx) -> grant_authorization("user")))
+    resp = authorize(HTTP.Request("GET", "/authorize?client_id=c1&state=%zz"))
+    @test resp.status == 400
+    @test HTTP.header(resp.headers, "Location", "") == ""
+
+    store = InMemoryTokenStore()
+    authenticator = BasicCredentialsAuthenticator(credentials = Dict("rs" => "pw"))
+    for build in (build_introspection_handler, build_revocation_handler)
+        handler = build(store; authenticator)
+        @test handler(HTTP.Request("POST", "/x", ["Authorization" => basic("é:x")], "token=x")).status == 401
+        for body in ("token=%zz", "token=a b\t#?", "é=1")
+            resp = handler(HTTP.Request("POST", "/x", ["Authorization" => basic("rs:pw")], body))
+            @test resp.status in (200, 400)
+        end
+        @test error_code(handler(HTTP.Request("POST", "/x", ["Authorization" => basic("rs:pw")], "token=%zz"))) == "invalid_request"
+    end
+    introspect = build_introspection_handler(store; authenticator)
+    issued = issue_access_token(issuer; subject = "user", store)
+    resp = introspect(HTTP.Request("POST", "/x", ["Authorization" => basic("rs:pw")], "token=$(issued.token)"))
+    @test JSON.parse(String(resp.body))["active"]
+
+    # A signature of the wrong length is an invalid token, not an internal error.
+    validator = TokenValidationConfig(issuer = "https://as.example", audience = ["https://api.example"],
+        jwks = Dict("keys" => [public_jwk(issuer)]))
+    middleware = protected_resource_middleware(req -> HTTP.Response(200, "ok"), validator;
+        resource_metadata_url = "https://api.example/.well-known/oauth-protected-resource")
+    header_segment, payload_segment, _ = split(issued.token, '.')
+    for signature in ("", "AAAA", OAuth.base64url(zeros(UInt8, 63)), OAuth.base64url(zeros(UInt8, 96)))
+        forged = string(header_segment, '.', payload_segment, '.', signature)
+        @test middleware(HTTP.Request("GET", "/r", ["Authorization" => "Bearer $(forged)"])).status == 401
+    end
+    @test middleware(HTTP.Request("GET", "/r", ["Authorization" => "Bearer $(issued.token)"])).status == 200
+
+    # NumericDate claims outside the representable range are not times.
+    @test OAuth.parse_numeric_claim(1.0e300) === nothing
+    @test OAuth.parse_numeric_claim(big(10)^30) === nothing
+    @test OAuth.parse_numeric_claim(typemax(Int)) === nothing
+    @test OAuth.parse_numeric_claim(-1) === nothing
+    @test OAuth.parse_numeric_claim("not a number") === nothing
+    @test OAuth.parse_numeric_claim(true) === nothing
+    @test OAuth.parse_numeric_claim(1700000000) == Dates.unix2datetime(1700000000)
+    @test OAuth.parse_numeric_claim(1700000000.9) == Dates.unix2datetime(1700000000)
+    @test OAuth.parse_numeric_claim("1700000000") == Dates.unix2datetime(1700000000)
+    signed(payload) = OAuth.build_jws_compact(OAuth.JOSEHeader(; alg = "ES256", kid = "k1"), payload, issuer.signer, :ES256)
+    far_future = signed(Dict{String,Any}("iss" => "https://as.example", "aud" => "https://api.example", "exp" => 1.0e300))
+    @test middleware(HTTP.Request("GET", "/r", ["Authorization" => "Bearer $(far_future)"])).status == 401
+end
+
 @testset "Authorization endpoint PKCE enforcement" begin
     resolver = (req, client_id, requested) -> "https://app.example/cb"
     consent = (req, ctx) -> grant_authorization("user-1")
